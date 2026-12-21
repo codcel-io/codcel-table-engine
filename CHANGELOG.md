@@ -5,7 +5,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 # Changelog
 
-## 0.2.1 (unreleased)
+## 0.2.1 - 2026-12-21
+
+Requires `codcel-calculation-engine` 0.2.1.
+
+Released together with the other Codcel engines. No changes.
 
 ## 0.2.0 - 2026-12-13
 

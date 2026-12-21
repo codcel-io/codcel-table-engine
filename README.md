@@ -65,7 +65,7 @@ Add the crate to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-codcel-table-engine = "0.2.0"
+codcel-table-engine = "0.2.1"
 ```
 
 Import and implement the trait:
