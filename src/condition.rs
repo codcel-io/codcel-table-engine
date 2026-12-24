@@ -34,11 +34,16 @@
 //! ```
 
 use crate::column_type::ColumnType;
+use crate::table_functions::{BOOLEAN_MARK, NUMBER_MARK};
 use codcel_calculation_engine::date_time_base::{date_time_to_excel, time_to_excel};
 use codcel_calculation_engine::value::Value;
 use codcel_calculation_engine::value_format::ValueFormat;
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::error::Error;
+
+/// A text that reads as a number, as a regular expression that both databases know.
+const NUMBER_PATTERN: &str = "^ *[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)? *$";
 
 /// Matches `^[a-zA-Z_][a-zA-Z0-9_]*$` without a regex, so there is no fallible
 /// initialisation to unwrap in a `static`.
@@ -114,7 +119,7 @@ pub enum WildcardPosition {
 /// Many variants include an `is_case_sensitive` boolean parameter:
 /// - When `true`, the value or column is used as-is
 /// - When `false`, the value or column is wrapped in `UPPER()` for case-insensitive comparison
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub enum ConditionValue {
     /// A literal value with case sensitivity control.
     ///
@@ -191,6 +196,27 @@ pub enum ConditionValue {
     /// - First field: The column name
     /// - Second field: The date/time part name (HOUR, MINUTE, SECOND, DAY, MONTH, YEAR)
     ExtractColumn(String, String),
+
+    /// A column of text whose numbers and booleans are marked
+    /// (see [`typed_cell`](crate::table_functions::typed_cell)), or a part of its text.
+    ///
+    /// A comparison of the column with a value or with a column of numbers is by type, as in
+    /// Excel: any number is less than any text, and any text less than `FALSE` and `TRUE`.
+    TypedColumn(String, TypedPart),
+}
+
+/// What a condition reads of a [`ConditionValue::TypedColumn`]. A number and a boolean have the
+/// text that Excel gives them: `12.5`, `TRUE`.
+#[derive(Debug, Clone)]
+pub enum TypedPart {
+    /// The cell. As text (for `LIKE`), it keeps its case when `true`.
+    Cell(bool),
+    /// The first characters, in upper case: `LEFT`.
+    Left(Value),
+    /// The characters from this one on. They keep their case when `true`.
+    From(Value, bool),
+    /// The number of characters: `LEN`.
+    Length,
 }
 
 impl ConditionValue {
@@ -344,6 +370,11 @@ impl ConditionValue {
     /// A [`ConditionValue::LengthColumn`] variant that generates `LENGTH(column)`.
     pub fn new_column_length(column: &str) -> ConditionValue {
         ConditionValue::LengthColumn(column.to_string())
+    }
+
+    /// Creates a reference to a column of text whose numbers and booleans are marked.
+    pub fn new_typed_column(column: &str, part: TypedPart) -> ConditionValue {
+        ConditionValue::TypedColumn(column.to_string(), part)
     }
 
     /// Generates the SQL string representation of this condition value.
@@ -528,14 +559,11 @@ impl ConditionValue {
                 let val = divisor_value.value(column_types, value_format)?;
                 Ok(format!("{column} % {val}"))
             }
-            ConditionValue::Condition(condition) => {
-                // Validate operator
-                validate_sql_operator(&condition.op)?;
-                let lhs = condition.lhs.value(column_types, value_format)?;
-                let rhs = condition.rhs.value(column_types, value_format)?;
-
-                Ok(format!("{} {} {}", lhs, condition.op, rhs))
-            }
+            // In brackets, as a nested condition is one operand: AND binds tighter than OR.
+            ConditionValue::Condition(condition) => Ok(format!(
+                "({})",
+                condition.condition(column_types, value_format)?
+            )),
             ConditionValue::SubStringColumn(column, length, is_case_sensitive) => {
                 validate_sql_identifier(column)?;
                 if *is_case_sensitive {
@@ -584,6 +612,29 @@ impl ConditionValue {
                     // Native timestamp/date column — use standard EXTRACT
                     Ok(format!("EXTRACT({} FROM {})", part, column))
                 }
+            }
+            ConditionValue::TypedColumn(column, part) => {
+                validate_sql_identifier(column)?;
+                // `SUBSTR` leaves out the mark.
+                let text = format!(
+                    "CASE WHEN {column} LIKE '{NUMBER_MARK}%' THEN SUBSTR({column}, 4) \
+                     WHEN {column} LIKE '{BOOLEAN_MARK}%' THEN UPPER(SUBSTR({column}, 4)) \
+                     ELSE {column} END"
+                );
+                Ok(match part {
+                    TypedPart::Cell(true) => text,
+                    TypedPart::Cell(false) => format!("UPPER({text})"),
+                    TypedPart::Left(length) => {
+                        format!("UPPER(SUBSTR({text}, 1, {}))", length.i32(value_format)?)
+                    }
+                    TypedPart::From(start, true) => {
+                        format!("SUBSTRING({text}, {})", start.i32(value_format)?)
+                    }
+                    TypedPart::From(start, false) => {
+                        format!("UPPER(SUBSTRING({text}, {}))", start.i32(value_format)?)
+                    }
+                    TypedPart::Length => format!("LENGTH({text})"),
+                })
             }
             ConditionValue::WildcardValue(value, is_case_sensitive, wildcard_position) => {
                 match value {
@@ -711,7 +762,7 @@ impl ConditionValue {
 /// let combined_rhs = ConditionValue::new_condition(condition);
 /// let combined = Condition::new(combined_lhs, "AND", combined_rhs);
 /// ```
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Condition {
     /// The left-hand side of the condition.
     pub lhs: ConditionValue,
@@ -724,6 +775,9 @@ pub struct Condition {
 
     /// The right-hand side of the condition.
     pub rhs: ConditionValue,
+
+    /// Whether this is a criterion of SUMIFS and the like (see [`Condition::criterion`]).
+    pub is_criterion: bool,
 }
 
 impl Condition {
@@ -744,6 +798,19 @@ impl Condition {
             lhs,
             op: op.to_string(),
             rhs,
+            is_criterion: false,
+        }
+    }
+
+    /// Creates a criterion, as SUMIFS, COUNTIFS and the like take.
+    ///
+    /// It differs from [`Condition::new`], which compares as Excel's operators do, for a
+    /// blank cell (NULL). An operator reads it as 0 next to a number, so `A1:A9<5` is true
+    /// for it. A criterion such as `"<5"` never matches it: only `""` and `"<>something"` do.
+    pub fn criterion(lhs: ConditionValue, op: &str, rhs: ConditionValue) -> Condition {
+        Condition {
+            is_criterion: true,
+            ..Condition::new(lhs, op, rhs)
         }
     }
 
@@ -776,10 +843,436 @@ impl Condition {
         // Validate operator to prevent SQL injection
         validate_sql_operator(&self.op)?;
 
+        if let Some(sql) = self.typed_comparison(column_types, value_format)? {
+            return Ok(sql);
+        }
+
+        if let Some(sql) = self.numbers_against_text(column_types)? {
+            return Ok(sql);
+        }
+
+        if let Some(sql) = self.columns_with_blanks(column_types, value_format)? {
+            return Ok(sql);
+        }
+
         let lhs = self.lhs.value(column_types, value_format)?;
         let rhs = self.rhs.value(column_types, value_format)?;
+        let sql = format!("{} {} {}", lhs, self.op, rhs);
 
-        Ok(format!("{} {} {}", lhs, self.op, rhs))
+        // SQL never matches a NULL, and Excel does match a blank cell.
+        match self.column_matching_blanks(column_types, value_format) {
+            Some(column) => Ok(format!("({sql} OR {column} IS NULL)")),
+            None => Ok(sql),
+        }
+    }
+}
+
+/// What a function gives for a blank cell.
+enum Blank {
+    Text,
+    Number(f64),
+}
+
+impl Condition {
+    /// The column this condition compares with a value, when the comparison is true of a blank
+    /// cell in it. A blank cell is `""` next to text, 0 next to a number and FALSE next to a
+    /// boolean.
+    fn column_matching_blanks(
+        &self,
+        column_types: &HashMap<String, ColumnType>,
+        value_format: &ValueFormat,
+    ) -> Option<String> {
+        let op = self.op.as_str();
+        let (column, value, op) = match (blank_operand(&self.lhs), compared_value(&self.rhs)) {
+            (Some(column), Some(value)) => (column, value, op),
+            _ => {
+                let value = compared_value(&self.lhs)?;
+                (blank_operand(&self.rhs)?, value, reversed(op))
+            }
+        };
+        let (name, blank) = column;
+        if name.contains(',') || !column_types.contains_key(name) {
+            return None;
+        }
+
+        if self.is_criterion {
+            let empty = text_of(value).is_some_and(str::is_empty);
+            let matches = match op {
+                "=" => empty,
+                "<>" | "!=" => !empty,
+                _ => false,
+            };
+            return matches.then(|| name.to_string());
+        }
+
+        let ordering = match (blank, text_of(value), boolean_of(value)) {
+            // What a function returns of a blank cell: LEN gives 0 and LEFT gives "".
+            (Some(Blank::Number(number)), None, None) => {
+                number.partial_cmp(&value.f64(value_format).ok()?)
+            }
+            (Some(Blank::Text) | None, Some(text), _) => Some("".cmp(text)),
+            (None, None, Some(boolean)) => Some(false.cmp(&boolean)),
+            (None, None, None) if is_number(value) => {
+                0.0_f64.partial_cmp(&value.f64(value_format).ok()?)
+            }
+            _ => None,
+        }?;
+        holds(op, ordering).then(|| name.to_string())
+    }
+
+    /// The SQL that compares a column of cells of different types with a value, or with a column
+    /// of numbers, by the type of each cell. `None` for another condition.
+    ///
+    /// Such a column is one of text. Its numbers and booleans are marked in a
+    /// [`ConditionValue::TypedColumn`]. In another column of text, a cell that reads as a number is
+    /// one next to a number, as the database would convert it if every cell did.
+    fn typed_comparison(
+        &self,
+        column_types: &HashMap<String, ColumnType>,
+        value_format: &ValueFormat,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let is_text = |column: &str| column_types.get(column) == Some(&ColumnType::Text);
+        let typed = |operand: &ConditionValue| match operand {
+            ConditionValue::TypedColumn(column, TypedPart::Cell(_)) => {
+                Some(CellTypes::marked(column))
+            }
+            ConditionValue::Columns(column, _) if is_text(column.trim()) => {
+                Some(CellTypes::unmarked(column.trim()))
+            }
+            _ => None,
+        };
+        let (cells, other, op) = match (typed(&self.lhs), typed(&self.rhs)) {
+            (Some(cells), _) => (cells, &self.rhs, self.op.as_str()),
+            (None, Some(cells)) => (cells, &self.lhs, reversed(&self.op)),
+            (None, None) => return Ok(None),
+        };
+        if !matches!(op, "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") {
+            return Ok(None);
+        }
+        let column = &cells.column;
+        validate_sql_identifier(column)?;
+        let known = |ordering| if holds(op, ordering) { "TRUE" } else { "FALSE" }.to_string();
+        let number = &cells.number;
+        let (less, greater) = (known(Ordering::Less), known(Ordering::Greater));
+
+        // A blank cell, a number, TRUE, FALSE and text
+        let [blank, number, yes, no, text] = match other {
+            ConditionValue::Value(value, is_case_sensitive) => {
+                if let Some(text) = text_of(value) {
+                    if !cells.is_marked && !matches!(op, "<" | "<=" | ">" | ">=") {
+                        return Ok(None);
+                    }
+                    let escaped = escape_sql_string(text);
+                    let compared = if *is_case_sensitive && !cells.is_marked {
+                        format!("{column} {op} '{escaped}'")
+                    } else {
+                        format!("UPPER({column}) {op} UPPER('{escaped}')")
+                    };
+                    if !cells.is_marked {
+                        // Whether a cell such as 7 is a number is not known here.
+                        if self.is_criterion {
+                            return Ok(None);
+                        }
+                        let (blank, is_boolean) = (known("".cmp(text)), &cells.is_boolean);
+                        return Ok(Some(format!(
+                            "CASE WHEN {} THEN {blank} WHEN {is_boolean} THEN {greater} \
+                             ELSE {compared} END",
+                            cells.is_blank
+                        )));
+                    }
+                    [
+                        known("".cmp(text)),
+                        less,
+                        greater.clone(),
+                        greater,
+                        compared,
+                    ]
+                } else if let Some(boolean) = boolean_of(value) {
+                    let (yes, no) = (known(true.cmp(&boolean)), known(false.cmp(&boolean)));
+                    [no.clone(), less.clone(), yes, no, less]
+                } else if is_number(value) {
+                    let value = single(value).f64(value_format)?;
+                    let blank = 0.0_f64.partial_cmp(&value).ok_or("Not a number")?;
+                    let compared = format!("{number} {op} {value}");
+                    [
+                        known(blank),
+                        compared,
+                        greater.clone(),
+                        greater.clone(),
+                        greater,
+                    ]
+                } else {
+                    return Ok(None);
+                }
+            }
+            ConditionValue::Columns(numbers, _)
+                if column_types
+                    .get(numbers.trim())
+                    .is_some_and(ColumnType::is_numeric) =>
+            {
+                validate_sql_identifier(numbers.trim())?;
+                let value = format!("COALESCE({}, 0)", numbers.trim());
+                let (blank, compared) =
+                    (format!("0 {op} {value}"), format!("{number} {op} {value}"));
+                [blank, compared, greater.clone(), greater.clone(), greater]
+            }
+            _ => return Ok(None),
+        };
+        // A criterion such as ">7" is about cells of its own type only, and "<>7" is true of others.
+        let [blank, number, yes, no, text] = if self.is_criterion {
+            let rest = known_other(op);
+            match other {
+                ConditionValue::Value(value, _) if boolean_of(value).is_some() => {
+                    [rest.clone(), rest.clone(), yes, no, rest]
+                }
+                ConditionValue::Value(value, _) if text_of(value).is_some() => {
+                    [blank, rest.clone(), rest.clone(), rest, text]
+                }
+                _ => [rest.clone(), number, rest.clone(), rest.clone(), rest],
+            }
+        } else {
+            [blank, number, yes, no, text]
+        };
+        Ok(Some(format!(
+            "CASE WHEN {} THEN {blank} WHEN {} THEN {number} WHEN {} THEN {yes} \
+             WHEN {} THEN {no} ELSE {text} END",
+            cells.is_blank, cells.is_number, cells.is_true, cells.is_false
+        )))
+    }
+
+    /// The SQL that compares two columns, either of which may hold blank cells. Two blank cells
+    /// are equal, and one is `""` or 0 next to a cell that is not.
+    fn columns_with_blanks(
+        &self,
+        column_types: &HashMap<String, ColumnType>,
+        value_format: &ValueFormat,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let (ConditionValue::Columns(lhs, _), ConditionValue::Columns(rhs, _)) =
+            (&self.lhs, &self.rhs)
+        else {
+            return Ok(None);
+        };
+        if !matches!(
+            self.op.as_str(),
+            "=" | "<>" | "!=" | "<" | "<=" | ">" | ">="
+        ) {
+            return Ok(None);
+        }
+        let blank = match (column_types.get(lhs.trim()), column_types.get(rhs.trim())) {
+            (Some(ColumnType::Text), Some(ColumnType::Text)) => "''",
+            (Some(lhs), Some(rhs)) if lhs.is_numeric() && rhs.is_numeric() => "0",
+            _ => return Ok(None),
+        };
+        let lhs = self.lhs.value(column_types, value_format)?;
+        let rhs = self.rhs.value(column_types, value_format)?;
+        Ok(Some(format!(
+            "COALESCE({lhs}, {blank}) {} COALESCE({rhs}, {blank})",
+            self.op
+        )))
+    }
+
+    /// The SQL that compares a column of numbers with text as Excel does. The
+    /// database would convert the text to a number, and `''` has none.
+    ///
+    /// In Excel any number is less than any text, and a blank cell (NULL) is
+    /// equal to `""` and less than other text. Text that is a number is left to
+    /// the database, which finds the equal number.
+    fn numbers_against_text(
+        &self,
+        column_types: &HashMap<String, ColumnType>,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        // `"" < c` is `c > ""`.
+        let (column, text, op) = match (&self.lhs, &self.rhs) {
+            (ConditionValue::Columns(column, _), ConditionValue::Value(value, _)) => {
+                (column.trim(), value, self.op.as_str())
+            }
+            (ConditionValue::Value(value, _), ConditionValue::Columns(column, _)) => {
+                (column.trim(), value, reversed(&self.op))
+            }
+            _ => return Ok(None),
+        };
+        let Some(text) = text_of(text) else {
+            return Ok(None);
+        };
+        let numeric = column_types.get(column).is_some_and(ColumnType::is_numeric);
+        if !numeric || text.trim().parse::<f64>().is_ok() {
+            return Ok(None);
+        }
+        validate_sql_identifier(column)?;
+        // A criterion that orders text, such as "<x", looks at text only.
+        if self.is_criterion && matches!(op, "<" | "<=" | ">" | ">=") {
+            return Ok(Some("FALSE".to_string()));
+        }
+        Ok(match (op, text.is_empty()) {
+            ("=" | ">=", true) => Some(format!("{column} IS NULL")),
+            ("<>" | "!=" | "<", true) => Some(format!("{column} IS NOT NULL")),
+            ("<=", _) | ("<>" | "!=" | "<", false) => Some("TRUE".to_string()),
+            (">", _) | ("=" | ">=", false) => Some("FALSE".to_string()),
+            _ => None,
+        })
+    }
+}
+
+/// The SQL that tells the types of the cells of a column of text apart.
+struct CellTypes {
+    column: String,
+    is_marked: bool,
+    is_blank: String,
+    is_number: String,
+    is_boolean: String,
+    is_true: String,
+    is_false: String,
+    /// The number in a cell that is one
+    number: String,
+}
+
+impl CellTypes {
+    fn marked(column: &str) -> CellTypes {
+        CellTypes {
+            column: column.to_string(),
+            is_marked: true,
+            is_blank: format!("{column} IS NULL"),
+            is_number: format!("{column} LIKE '{NUMBER_MARK}%'"),
+            is_boolean: format!("{column} LIKE '{BOOLEAN_MARK}%'"),
+            is_true: format!("{column} = '{BOOLEAN_MARK}true'"),
+            is_false: format!("{column} = '{BOOLEAN_MARK}false'"),
+            number: format!("CAST(SUBSTR({column}, 4) AS DOUBLE PRECISION)"),
+        }
+    }
+
+    fn unmarked(column: &str) -> CellTypes {
+        CellTypes {
+            column: column.to_string(),
+            is_marked: false,
+            // A blank text cell of a sheet may be stored as an empty text.
+            is_blank: format!("{column} IS NULL OR {column} = ''"),
+            is_number: format!("{column} ~ '{NUMBER_PATTERN}'"),
+            is_boolean: format!("LOWER({column}) IN ('true', 'false')"),
+            is_true: format!("LOWER({column}) = 'true'"),
+            is_false: format!("LOWER({column}) = 'false'"),
+            number: format!("CAST(TRIM({column}) AS DOUBLE PRECISION)"),
+        }
+    }
+}
+
+/// The SQL that is the number in a cell of a column of text, and NULL for another cell. For totals
+/// of a column of numbers and text.
+pub fn number_in_text(column: &str) -> String {
+    let cells = CellTypes::unmarked(column);
+    format!("CASE WHEN {} THEN {} END", cells.is_number, cells.number)
+}
+
+/// What a criterion is of a cell of another type than its own.
+fn known_other(op: &str) -> String {
+    if matches!(op, "<>" | "!=") {
+        "TRUE"
+    } else {
+        "FALSE"
+    }
+    .to_string()
+}
+
+/// Whether `op` is true of two values in this order.
+fn holds(op: &str, ordering: Ordering) -> bool {
+    match op {
+        "=" => ordering.is_eq(),
+        "<>" | "!=" => ordering.is_ne(),
+        "<" => ordering.is_lt(),
+        "<=" => ordering.is_le(),
+        ">" => ordering.is_gt(),
+        ">=" => ordering.is_ge(),
+        _ => false,
+    }
+}
+
+/// The operator that compares the operands the other way round: `"" < c` is `c > ""`.
+fn reversed(op: &str) -> &str {
+    match op {
+        "<" => ">",
+        "<=" => ">=",
+        ">" => "<",
+        ">=" => "<=",
+        other => other,
+    }
+}
+
+/// The column an operand reads, and what the operand is for a blank cell in it: `None` when that
+/// depends on what it is compared with, as it does for the cell itself.
+fn blank_operand(operand: &ConditionValue) -> Option<(&str, Option<Blank>)> {
+    let (column, blank) = match operand {
+        ConditionValue::Columns(column, _) => (column, None),
+        ConditionValue::SubstrColumn(column, _) | ConditionValue::SubStringColumn(column, _, _) => {
+            (column, Some(Blank::Text))
+        }
+        ConditionValue::LengthColumn(column)
+        | ConditionValue::ModColumn(column, _)
+        | ConditionValue::TypedColumn(column, TypedPart::Length) => {
+            (column, Some(Blank::Number(0.0)))
+        }
+        ConditionValue::TypedColumn(column, _) => (column, Some(Blank::Text)),
+        ConditionValue::ExtractColumn(column, part) => {
+            // A blank cell is the date 0, which Excel shows as 0 January 1900.
+            let number = match part.as_str() {
+                "MONTH" => 1.0,
+                "YEAR" => 1900.0,
+                _ => 0.0,
+            };
+            (column, Some(Blank::Number(number)))
+        }
+        _ => return None,
+    };
+    Some((column.trim(), blank))
+}
+
+/// The value an operand holds.
+fn compared_value(operand: &ConditionValue) -> Option<&Value> {
+    match operand {
+        ConditionValue::Value(value, _) | ConditionValue::SubstrValue(value, _) => Some(value),
+        _ => None,
+    }
+}
+
+/// The only cell of a single-cell range, or the value itself.
+fn single(value: &Value) -> &Value {
+    match value {
+        Value::AreaValue(rows) => match rows.as_slice() {
+            [row] => match row.as_slice() {
+                [cell] => cell,
+                _ => value,
+            },
+            _ => value,
+        },
+        _ => value,
+    }
+}
+
+fn boolean_of(value: &Value) -> Option<bool> {
+    match single(value) {
+        Value::Bool(boolean) | Value::OptionBool(Some(boolean)) => Some(*boolean),
+        _ => None,
+    }
+}
+
+fn is_number(value: &Value) -> bool {
+    matches!(
+        single(value),
+        Value::F64(_)
+            | Value::I32(_)
+            | Value::OptionF64(_)
+            | Value::OptionI32(_)
+            | Value::ChronoDateTime(_)
+            | Value::OptionChronoDateTime(Some(_))
+            | Value::Time(_)
+            | Value::OptionTime(Some(_))
+    )
+}
+
+/// The text a value holds, a single cell's included.
+fn text_of(value: &Value) -> Option<&str> {
+    match single(value) {
+        Value::String(text) => Some(text),
+        Value::OptionString(text) => Some(text.as_deref().unwrap_or_default()),
+        _ => None,
     }
 }
 
@@ -801,7 +1294,7 @@ fn wildcard(value: &str, wildcard_position: &WildcardPosition) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{Condition, ConditionValue, WildcardPosition};
+    use super::{Condition, ConditionValue, TypedPart, WildcardPosition, NUMBER_PATTERN};
     use crate::column_type::ColumnType;
     use codcel_calculation_engine::value::Value;
     use codcel_calculation_engine::value_format::ValueFormat;
@@ -818,6 +1311,291 @@ mod tests {
             currency_symbol: String::new(),
             ..Default::default()
         }
+    }
+
+    #[test]
+    fn cells_of_different_types_are_compared_by_type() {
+        let types = HashMap::from([
+            ("n".to_string(), ColumnType::Double),
+            ("m".to_string(), ColumnType::Text),
+        ]);
+        let sql = |lhs, op, rhs| {
+            let condition = Condition::new(lhs, op, rhs);
+            condition.condition(&types, &create_value_format()).unwrap()
+        };
+        let value = |value| ConditionValue::new_value(value, false);
+        let cell = || ConditionValue::new_typed_column("m", TypedPart::Cell(false));
+        let case = |blank: &str, number: &str, yes: &str, no: &str, text: &str| {
+            format!(
+                "CASE WHEN m IS NULL THEN {blank} WHEN m LIKE '*N*%' THEN {number} \
+                 WHEN m = '*B*true' THEN {yes} WHEN m = '*B*false' THEN {no} ELSE {text} END"
+            )
+        };
+        let number = "CAST(SUBSTR(m, 4) AS DOUBLE PRECISION)";
+        assert_eq!(
+            sql(cell(), "=", value(Value::I32(7))),
+            case("FALSE", &format!("{number} = 7"), "FALSE", "FALSE", "FALSE")
+        );
+        // 7 < m
+        assert_eq!(
+            sql(value(Value::I32(7)), "<", cell()),
+            case("FALSE", &format!("{number} > 7"), "TRUE", "TRUE", "TRUE")
+        );
+        assert_eq!(
+            sql(cell(), "<>", value(Value::String("it's".to_string()))),
+            case("TRUE", "TRUE", "TRUE", "TRUE", "UPPER(m) <> UPPER('it''s')")
+        );
+        assert_eq!(
+            sql(cell(), "=", value(Value::Bool(false))),
+            case("TRUE", "FALSE", "FALSE", "TRUE", "FALSE")
+        );
+        assert_eq!(
+            sql(ConditionValue::new_columns("n", false), "<=", cell()),
+            case(
+                "0 >= COALESCE(n, 0)",
+                &format!("{number} >= COALESCE(n, 0)"),
+                "TRUE",
+                "TRUE",
+                "TRUE"
+            )
+        );
+    }
+
+    #[test]
+    fn cells_of_a_text_column_that_are_numbers_are_compared_as_numbers() {
+        let format = create_value_format();
+        let types = HashMap::from([
+            ("t".to_string(), ColumnType::Text),
+            ("n".to_string(), ColumnType::Integer),
+        ]);
+        let column = || ConditionValue::new_columns("t", false);
+        let value = |value| ConditionValue::new_value(value, false);
+        // The results of a blank cell, a number, TRUE, FALSE and text
+        let sql = |results: [&str; 5]| {
+            format!(
+                "CASE WHEN t IS NULL OR t = '' THEN {} WHEN t ~ '{NUMBER_PATTERN}' THEN {} \
+                 WHEN LOWER(t) = 'true' THEN {} WHEN LOWER(t) = 'false' THEN {} ELSE {} END",
+                results[0], results[1], results[2], results[3], results[4]
+            )
+        };
+        let number = "CAST(TRIM(t) AS DOUBLE PRECISION)";
+        let compared = |condition: Condition| condition.condition(&types, &format).unwrap();
+
+        let over = format!("{number} > 7");
+        assert_eq!(
+            compared(Condition::new(column(), ">", value(Value::I32(7)))),
+            sql(["FALSE", &over, "TRUE", "TRUE", "TRUE"])
+        );
+        // SUMIFS(..., ">7") reads numbers only, and "<>7" is true of anything else.
+        assert_eq!(
+            compared(Condition::criterion(column(), ">", value(Value::I32(7)))),
+            sql(["FALSE", &over, "FALSE", "FALSE", "FALSE"])
+        );
+        let not = format!("{number} <> 7");
+        assert_eq!(
+            compared(Condition::criterion(column(), "<>", value(Value::I32(7)))),
+            sql(["TRUE", &not, "TRUE", "TRUE", "TRUE"])
+        );
+        assert_eq!(
+            compared(Condition::new(column(), "=", value(Value::Bool(true)))),
+            sql(["FALSE", "FALSE", "TRUE", "FALSE", "FALSE"])
+        );
+        // `n < t` is `t > n`.
+        let columns = ConditionValue::new_columns("n", false);
+        assert_eq!(
+            compared(Condition::new(columns, "<", column())),
+            sql([
+                "0 > COALESCE(n, 0)",
+                &format!("{number} > COALESCE(n, 0)"),
+                "TRUE",
+                "TRUE",
+                "TRUE"
+            ])
+        );
+        // Text is compared as before.
+        let text = || value(Value::String("x".to_string()));
+        assert_eq!(
+            compared(Condition::new(column(), "=", text())),
+            "UPPER(t) = UPPER('x')"
+        );
+        assert_eq!(
+            compared(Condition::criterion(column(), ">", text())),
+            "UPPER(t) > UPPER('x')"
+        );
+    }
+
+    #[test]
+    fn numbers_are_compared_with_text_as_excel_does() {
+        let types = HashMap::from([
+            ("n".to_string(), ColumnType::Double),
+            ("t".to_string(), ColumnType::Text),
+        ]);
+        let column = |name: &str| ConditionValue::new_columns(name, false);
+        let text = |text: &str| ConditionValue::new_value(Value::String(text.to_string()), false);
+        let sql = |c: Condition| c.condition(&types, &create_value_format()).unwrap();
+        for (op, empty, other) in [
+            ("=", "n IS NULL", "FALSE"),
+            ("<>", "n IS NOT NULL", "TRUE"),
+            ("<", "n IS NOT NULL", "TRUE"),
+            ("<=", "TRUE", "TRUE"),
+            (">", "FALSE", "FALSE"),
+            (">=", "n IS NULL", "FALSE"),
+        ] {
+            assert_eq!(
+                sql(Condition::new(column("n"), op, text(""))),
+                empty,
+                "{op}"
+            );
+            assert_eq!(
+                sql(Condition::new(column("n"), op, text("x"))),
+                other,
+                "{op}"
+            );
+        }
+        assert_eq!(
+            sql(Condition::new(text(""), ">", column("n"))),
+            "n IS NOT NULL"
+        );
+        assert_eq!(
+            sql(Condition::new(column("t"), "<>", text(""))),
+            "UPPER(t) <> UPPER('')"
+        );
+        assert_eq!(
+            sql(Condition::new(column("n"), "=", text("5"))),
+            "n = UPPER('5')"
+        );
+        let nested = Condition::new(
+            ConditionValue::new_condition(Condition::new(column("n"), "<>", text(""))),
+            "AND",
+            ConditionValue::new_condition(Condition::new(column("t"), "=", text("a"))),
+        );
+        assert_eq!(sql(nested), "(n IS NOT NULL) AND (UPPER(t) = UPPER('a'))");
+    }
+
+    #[test]
+    fn a_blank_cell_is_compared_as_excel_does() {
+        let types = HashMap::from([
+            ("n".to_string(), ColumnType::Double),
+            ("m".to_string(), ColumnType::Integer),
+            ("t".to_string(), ColumnType::Text),
+            ("u".to_string(), ColumnType::Text),
+            ("b".to_string(), ColumnType::Boolean),
+        ]);
+        let matches_blank = |condition: Condition| {
+            let sql = condition.condition(&types, &ValueFormat::default());
+            let sql = sql.unwrap_or_default();
+            // A comparison by the type of each cell has the blank cell's result first.
+            match sql.split_once("CASE WHEN ") {
+                Some((_, cases)) => {
+                    let (when, then) = cases.split_once(" THEN ").unwrap_or_default();
+                    assert!(when.contains(" IS NULL"), "{sql}");
+                    then.starts_with("TRUE ")
+                }
+                None => sql.contains(" IS NULL)"),
+            }
+        };
+        let column = |name: &str| ConditionValue::new_columns(name, false);
+        let value = |value: Value| ConditionValue::new_value(value, false);
+        let text = |text: &str| value(Value::String(text.to_string()));
+
+        // (column, operator, value, whether a blank cell matches, whether a criterion does)
+        for (name, op, other, operator, criterion) in [
+            ("t", "=", Value::String(String::new()), true, true),
+            ("t", "<>", Value::String(String::new()), false, false),
+            ("t", "=", Value::String("x".into()), false, false),
+            ("t", "<>", Value::String("x".into()), true, true),
+            ("t", "<", Value::String("x".into()), true, false),
+            ("t", ">", Value::String("x".into()), false, false),
+            ("n", "=", Value::I32(0), true, false),
+            ("n", "<>", Value::F64(0.0), false, true),
+            ("n", "<", Value::F64(3.0), true, false),
+            ("n", ">", Value::F64(3.0), false, false),
+            (
+                "n",
+                ">=",
+                Value::AreaValue(vec![vec![Value::F64(-1.0)]]),
+                true,
+                false,
+            ),
+            ("b", "=", Value::Bool(false), true, false),
+            ("b", "=", Value::Bool(true), false, false),
+        ] {
+            let plain = Condition::new(column(name), op, value(other.clone()));
+            assert_eq!(matches_blank(plain), operator, "{name} {op} {other:?}");
+            let sumifs = Condition::criterion(column(name), op, value(other.clone()));
+            assert_eq!(
+                matches_blank(sumifs),
+                criterion,
+                "criterion {name} {op} {other:?}"
+            );
+        }
+        // The value first: 3 > n.
+        assert!(matches_blank(Condition::new(
+            value(Value::I32(3)),
+            ">",
+            column("n")
+        )));
+
+        let left = |op| {
+            let length = Value::I32(1);
+            Condition::new(
+                ConditionValue::new_substr_columns("t", length.clone()),
+                op,
+                ConditionValue::new_substr_value(Value::String("x".into()), length),
+            )
+        };
+        assert!(matches_blank(left("<>")));
+        assert!(!matches_blank(left("=")));
+        let length = ConditionValue::new_column_length("t");
+        assert!(matches_blank(Condition::new(
+            length,
+            "=",
+            value(Value::I32(0))
+        )));
+
+        let sql = |condition: Condition| {
+            condition
+                .condition(&types, &ValueFormat::default())
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            sql(Condition::new(column("t"), "<>", column("u"))),
+            "COALESCE(UPPER(t), '') <> COALESCE(UPPER(u), '')"
+        );
+        assert_eq!(
+            sql(Condition::new(column("n"), "=", column("m"))),
+            "COALESCE(n, 0) = COALESCE(m, 0)"
+        );
+        // Text is never a number, whichever way it sorts.
+        assert_eq!(
+            sql(Condition::criterion(column("n"), "<", text("x"))),
+            "FALSE"
+        );
+    }
+
+    #[test]
+    fn nested_conditions_keep_their_brackets() {
+        let is = |name: &str, number: i32| {
+            Condition::new(
+                ConditionValue::new_columns(name, true),
+                "=",
+                ConditionValue::new_value(Value::I32(number), false),
+            )
+        };
+        let nest = |lhs, op, rhs| {
+            Condition::new(
+                ConditionValue::new_condition(lhs),
+                op,
+                ConditionValue::new_condition(rhs),
+            )
+        };
+        let either = nest(is("a", 1), "OR", is("a", 2));
+        let both = nest(is("b", 3), "AND", either);
+        assert_eq!(
+            both.condition(&HashMap::new(), &ValueFormat::default())
+                .unwrap_or_default(),
+            "(b = 3) AND ((a = 1) OR (a = 2))"
+        );
     }
 
     #[test]
@@ -1148,7 +1926,7 @@ mod tests {
         let value_format = create_value_format();
 
         let result = condition_value.value(&column_types, &value_format).unwrap();
-        assert_eq!(result, "'test' = 42");
+        assert_eq!(result, "('test' = 42)");
     }
 
     #[test]
@@ -1309,6 +2087,9 @@ mod tests {
         let value_format = create_value_format();
 
         let result = condition3.condition(&column_types, &value_format).unwrap();
-        assert_eq!(result, "UPPER(column1) = UPPER('value1') OR column2 > 42");
+        assert_eq!(
+            result,
+            "(UPPER(column1) = UPPER('value1')) OR (column2 > 42)"
+        );
     }
 }

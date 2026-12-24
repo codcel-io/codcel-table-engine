@@ -18,6 +18,45 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
+/// Starts the text of a number in a table column of text: `*N*7`.
+pub const NUMBER_MARK: &str = "*N*";
+/// Starts the text of a boolean in a table column of text: `*B*true`.
+pub const BOOLEAN_MARK: &str = "*B*";
+
+/// The number or the boolean that `text`, a cell of a column of text, stands for.
+///
+/// A table column has one type. One that holds both text and numbers is a column of text, where
+/// these marks tell the number 7 from the text "7". `None` for any other text.
+pub fn typed_cell(text: &str) -> Option<Value> {
+    if let Some(number) = text.strip_prefix(NUMBER_MARK) {
+        return number.parse().map(Value::F64).ok();
+    }
+    text.strip_prefix(BOOLEAN_MARK)?
+        .parse()
+        .map(Value::Bool)
+        .ok()
+}
+
+/// The cell of a column that holds numbers or booleans as well as text, and so is a column of text
+/// without marks. A number is one only when it is written as a number is, so `"007"` stays text.
+///
+/// The table says which columns those are: in a column of text only, `"7"` is text.
+pub fn mixed_cell(text: &str) -> Value {
+    match text {
+        "" => return Value::None,
+        "true" => return Value::Bool(true),
+        "false" => return Value::Bool(false),
+        _ => {}
+    }
+    let digits = text.strip_prefix('-').unwrap_or(text);
+    let is_plain = digits.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+        && !(digits.starts_with('0') && digits.as_bytes().get(1).is_some_and(|b| *b != b'.'));
+    match text.parse::<f64>() {
+        Ok(number) if is_plain => Value::F64(number),
+        _ => Value::String(text.to_string()),
+    }
+}
+
 /// Collection of named table functions (both regular and parameterized).
 ///
 /// This struct holds optional maps of function names to their implementations.
@@ -75,3 +114,60 @@ pub type ParamTableFunctionType =
         Arc<Input>,
         Vec<Value>,
     ) -> Pin<Box<dyn Future<Output = Result<Value, Box<dyn Error + Send + Sync>>> + Send>>;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_marked_cell_has_its_own_type() {
+        assert!(matches!(typed_cell("*N*7"), Some(Value::F64(n)) if n == 7.0));
+        assert!(matches!(typed_cell("*N*-2.5"), Some(Value::F64(n)) if n == -2.5));
+        assert!(matches!(typed_cell("*N*45000.0"), Some(Value::F64(n)) if n == 45000.0));
+        assert!(matches!(typed_cell("*B*true"), Some(Value::Bool(true))));
+        assert!(matches!(typed_cell("*B*false"), Some(Value::Bool(false))));
+    }
+
+    #[test]
+    fn a_cell_of_a_mixed_column_has_the_type_it_is_written_as() {
+        for (text, number) in [
+            ("7", 7.0),
+            ("-2.5", -2.5),
+            ("0", 0.0),
+            ("0.5", 0.5),
+            ("45000.0", 45000.0),
+        ] {
+            assert!(
+                matches!(mixed_cell(text), Value::F64(n) if n == number),
+                "{text}"
+            );
+        }
+        assert!(matches!(mixed_cell("true"), Value::Bool(true)));
+        assert!(matches!(mixed_cell("false"), Value::Bool(false)));
+        assert!(matches!(mixed_cell(""), Value::None));
+        for text in [
+            "007", "x", "1e5", "-", ".", "1.2.3", "NaN", "inf", "TRUE", " 7", "+7",
+        ] {
+            assert!(
+                matches!(mixed_cell(text), Value::String(t) if t == text),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
+    fn other_text_stays_text() {
+        for text in [
+            "7",
+            "true",
+            "",
+            "*N*",
+            "*N*x",
+            "*B*7",
+            "*F*name",
+            "*P*name:7",
+        ] {
+            assert!(typed_cell(text).is_none(), "{text}");
+        }
+    }
+}

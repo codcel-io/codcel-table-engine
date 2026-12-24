@@ -9,6 +9,10 @@
 //! These constants mirror the behavior of Excel's XLOOKUP and XMATCH functions,
 //! providing different matching and searching strategies.
 
+/// The lookup value that stands for a blank cell in XLOOKUP and XMATCH, whose values are passed as
+/// text: a blank finds a blank cell, which an empty text does not.
+pub const BLANK_LOOKUP_VALUE: &str = "\0";
+
 /// Exact match mode for XLOOKUP/XMATCH operations.
 ///
 /// When used, the lookup will only return a result if an exact match is found.
@@ -59,3 +63,52 @@ pub const X_SEARCH_MODE_BINARY_FIRST: i32 = 2;
 /// Performs a binary search on sorted data. The search column must be sorted
 /// in descending order. Returns the last matching element found.
 pub const X_SEARCH_MODE_BINARY_LAST: i32 = -2;
+
+/// The SQL `LIKE` pattern (with its default escape, `\`) for an Excel wildcard pattern: `*` is any
+/// text, `?` is any one character, and `~` makes the character after it an ordinary one (a `~` at
+/// the end is ignored). The pattern still needs its quotes escaped to go into a query.
+pub fn like_pattern(excel_pattern: &str) -> String {
+    let mut like = String::with_capacity(excel_pattern.len());
+    let mut characters = excel_pattern.chars().peekable();
+    while let Some(character) = characters.next() {
+        let literal = match character {
+            '*' => {
+                like.push('%');
+                continue;
+            }
+            '?' => {
+                like.push('_');
+                continue;
+            }
+            '~' => match characters.next() {
+                Some(next) => next,
+                None => break,
+            },
+            other => other,
+        };
+        if matches!(literal, '%' | '_' | '\\') {
+            like.push('\\');
+        }
+        like.push(literal);
+    }
+    like
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn like_patterns() {
+        for (excel, like) in [
+            ("ab*", "ab%"),
+            ("a?c", "a_c"),
+            ("~*a~?~~", "*a?~"),
+            ("50%_\\", "50\\%\\_\\\\"),
+            ("a~b~", "ab"),
+            ("~a~~b", "a~b"),
+        ] {
+            assert_eq!(like_pattern(excel), like, "{excel}");
+        }
+    }
+}

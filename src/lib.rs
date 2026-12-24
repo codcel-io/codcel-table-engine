@@ -21,6 +21,7 @@
 pub mod codcel_table;
 pub mod column_type;
 pub mod condition;
+pub mod row_match;
 pub mod searchable;
 pub mod sql_modifiers;
 pub mod table_constants;

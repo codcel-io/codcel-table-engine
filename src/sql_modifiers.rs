@@ -39,6 +39,14 @@
 ///     ..Default::default()
 /// };
 /// ```
+use codcel_calculation_engine::arithmetic_base::{count, counta, max, min, sum};
+use codcel_calculation_engine::excel_error::{err_to_box, ExcelError};
+use codcel_calculation_engine::lookup_reference_base::if_empty_or_no_match;
+use codcel_calculation_engine::statistical_base::average;
+use codcel_calculation_engine::value::Value;
+use codcel_calculation_engine::value_format::ValueFormat;
+use std::error::Error;
+
 #[derive(Debug, Clone, Default)]
 pub struct SqlModifiers {
     /// ORDER BY clause: Vec of (column_index_1_based, descending).
@@ -70,12 +78,17 @@ impl SqlModifiers {
 pub enum SqlAggregate {
     /// SUM(col) — Excel SUM
     Sum,
-    /// COUNT(*) — Excel COUNT
+    /// COUNT(*) — the number of rows, as COUNTIFS gives
     Count,
+    /// COUNT(col) — Excel COUNT (counts numbers, not blank cells)
+    CountNumbers,
     /// COUNT(col) — Excel COUNTA (counts non-null values)
     CountA,
     /// AVG(col) — Excel AVERAGE
     Average,
+    /// SUM(col) / COUNT(*) — `SUMPRODUCT((A:A="x")*B:B)/SUMPRODUCT((A:A="x")*1)`, where a blank
+    /// cell counts as 0, unlike in AVERAGE
+    AverageOfRows,
     /// MIN(col) — Excel MIN
     Min,
     /// MAX(col) — Excel MAX
@@ -91,13 +104,60 @@ pub enum SqlAggregate {
 }
 
 impl SqlAggregate {
+    /// The aggregate of a FILTER that keeps no rows, from its `if_empty`
+    /// (`filter_without_if_empty` when it has none). The calculation engine works it out, as it
+    /// does when no table is queried: `SUM` of no rows is `#CALC!`, and `COUNT` of them is 0.
+    ///
+    /// # Errors
+    /// The error Excel gives: that of FILTER, or `#VALUE!` for an `if_empty` that is no number.
+    pub fn of_no_rows(
+        &self,
+        if_empty: Value,
+        value_format: &ValueFormat,
+    ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+        let kept = if_empty_or_no_match(if_empty);
+        // COUNT and COUNTA take an error as a value.
+        let counted = |kept: Result<Value, Box<dyn Error + Send + Sync>>| {
+            vec![kept.unwrap_or_else(|error| Value::Error(ExcelError::from_err(error.as_ref())))]
+        };
+        match self {
+            SqlAggregate::Count => Ok(Value::I32(0)),
+            SqlAggregate::CountNumbers => count(counted(kept), value_format),
+            SqlAggregate::CountA => counta(counted(kept), value_format),
+            SqlAggregate::Sum => sum(vec![kept?], false, value_format),
+            SqlAggregate::Average => average(vec![kept?], false, value_format),
+            // The FILTER of these rows is not in the workbook: it divides by a count of 0.
+            SqlAggregate::AverageOfRows => Err(err_to_box(ExcelError::Div0)),
+            SqlAggregate::Min => min(vec![kept?], false, value_format),
+            SqlAggregate::Max => max(vec![kept?], false, value_format),
+            SqlAggregate::StdevS
+            | SqlAggregate::StdevP
+            | SqlAggregate::VarS
+            | SqlAggregate::VarP => Err(err_to_box(ExcelError::Div0)),
+        }
+    }
+
+    /// The aggregate of rows that hold no number, where Excel has one: `None` for the counts and
+    /// for an average with blank cells as 0.
+    pub fn of_no_numbers(&self) -> Option<Result<Value, Box<dyn Error + Send + Sync>>> {
+        match self {
+            SqlAggregate::Count
+            | SqlAggregate::CountNumbers
+            | SqlAggregate::CountA
+            | SqlAggregate::AverageOfRows => None,
+            SqlAggregate::Sum | SqlAggregate::Min | SqlAggregate::Max => Some(Ok(Value::F64(0.0))),
+            _ => Some(Err(err_to_box(ExcelError::Div0))),
+        }
+    }
+
     /// Returns the SQL function name for this aggregate.
     pub fn sql_function(&self) -> &'static str {
         match self {
             SqlAggregate::Sum => "SUM",
             SqlAggregate::Count => "COUNT",
+            SqlAggregate::CountNumbers => "COUNT",
             SqlAggregate::CountA => "COUNT",
-            SqlAggregate::Average => "AVG",
+            SqlAggregate::Average | SqlAggregate::AverageOfRows => "AVG",
             SqlAggregate::Min => "MIN",
             SqlAggregate::Max => "MAX",
             SqlAggregate::StdevS => "STDDEV_SAMP",
@@ -123,6 +183,23 @@ impl SqlAggregate {
                 // COUNT already uses "*" - handled by caller
                 "COUNT(*)".to_string()
             }
+            SqlAggregate::CountNumbers => {
+                let counts: Vec<String> = numeric_cols
+                    .iter()
+                    .map(|c| format!("COUNT({})", c))
+                    .collect();
+                counts.join(" + ")
+            }
+            SqlAggregate::AverageOfRows => {
+                let sums: Vec<String> = numeric_cols
+                    .iter()
+                    .map(|c| format!("COALESCE(SUM({}), 0)", c))
+                    .collect();
+                format!(
+                    "CAST({} AS DOUBLE PRECISION) / NULLIF(COUNT(*), 0)",
+                    sums.join(" + ")
+                )
+            }
             SqlAggregate::Average => {
                 if numeric_cols.len() == 1 {
                     format!("AVG({})", numeric_cols[0])
@@ -137,7 +214,12 @@ impl SqlAggregate {
                         .iter()
                         .map(|c| format!("COUNT({})", c))
                         .collect();
-                    format!("({}) / NULLIF({}, 0)", sums.join(" + "), counts.join(" + "))
+                    // Sums and counts of whole numbers would be divided as whole numbers.
+                    format!(
+                        "CAST({} AS DOUBLE PRECISION) / NULLIF({}, 0)",
+                        sums.join(" + "),
+                        counts.join(" + ")
+                    )
                 }
             }
             SqlAggregate::Sum => {
@@ -217,5 +299,37 @@ impl SqlAggregate {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use codcel_calculation_engine::lookup_reference_base::filter_without_if_empty;
+
+    /// Excel's results of each aggregate around a FILTER that keeps nothing.
+    #[test]
+    fn aggregates_of_no_rows() {
+        use SqlAggregate::*;
+        let format = ValueFormat::from_language("en-US");
+        let of = |aggregate: &SqlAggregate, if_empty: Value| {
+            aggregate
+                .of_no_rows(if_empty, &format)
+                .map_err(|error| ExcelError::from_err(error.as_ref()))
+                .and_then(|value| value.f64(&format).map_err(|_| ExcelError::Value))
+        };
+        for aggregate in [Sum, Average, Min, Max] {
+            let none = of(&aggregate, filter_without_if_empty());
+            assert_eq!(none, Err(ExcelError::Calc), "{aggregate:?}");
+            assert_eq!(of(&aggregate, Value::I32(5)), Ok(5.0), "{aggregate:?}");
+            assert_eq!(of(&aggregate, Value::None), Ok(0.0), "{aggregate:?}");
+            let text = of(&aggregate, Value::String("none".to_string()));
+            assert_eq!(text, Err(ExcelError::Value), "{aggregate:?}");
+        }
+        assert_eq!(of(&AverageOfRows, Value::None), Err(ExcelError::Div0));
+        assert_eq!(of(&CountNumbers, filter_without_if_empty()), Ok(0.0));
+        assert_eq!(of(&CountNumbers, Value::I32(5)), Ok(1.0));
+        assert_eq!(of(&CountA, filter_without_if_empty()), Ok(1.0));
+        assert_eq!(of(&CountA, Value::String(String::new())), Ok(1.0));
     }
 }
