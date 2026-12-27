@@ -940,7 +940,10 @@ impl Condition {
         column_types: &HashMap<String, ColumnType>,
         value_format: &ValueFormat,
     ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
-        let is_text = |column: &str| column_types.get(column) == Some(&ColumnType::Text);
+        if let Some(sql) = self.comparison_with_text_alone(column_types, value_format)? {
+            return Ok(Some(sql));
+        }
+        let is_text = |column: &str| column_types.get(column).is_some_and(ColumnType::is_text);
         let typed = |operand: &ConditionValue| match operand {
             ConditionValue::TypedColumn(column, TypedPart::Cell(_)) => {
                 Some(CellTypes::marked(column))
@@ -1049,6 +1052,75 @@ impl Condition {
         )))
     }
 
+    /// The SQL that compares a column whose cells are all text ([`ColumnType::OnlyText`]) with a
+    /// number, a boolean or a column of numbers. No text is equal to those: it is greater than any
+    /// number, and less than `FALSE` and `TRUE`. `None` for another condition.
+    ///
+    /// A criterion does take the text `"7"` for `7` and for `"=7"`, so that one is left to
+    /// [`Condition::typed_comparison`].
+    fn comparison_with_text_alone(
+        &self,
+        column_types: &HashMap<String, ColumnType>,
+        value_format: &ValueFormat,
+    ) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+        let only_text = |operand: &ConditionValue| match operand {
+            ConditionValue::Columns(column, _)
+                if column_types.get(column.trim()) == Some(&ColumnType::OnlyText) =>
+            {
+                Some(column.trim().to_string())
+            }
+            _ => None,
+        };
+        let (column, other, op) = match (only_text(&self.lhs), only_text(&self.rhs)) {
+            (Some(column), _) => (column, &self.rhs, self.op.as_str()),
+            (None, Some(column)) => (column, &self.lhs, reversed(&self.op)),
+            (None, None) => return Ok(None),
+        };
+        if !matches!(op, "=" | "<>" | "!=" | "<" | "<=" | ">" | ">=") {
+            return Ok(None);
+        }
+        validate_sql_identifier(&column)?;
+        let sql = |is_true: bool| if is_true { "TRUE" } else { "FALSE" }.to_string();
+
+        // What the comparison is of a blank cell, and of a text
+        let (blank, text) = match other {
+            ConditionValue::Value(value, _) if text_of(value).is_some() => return Ok(None),
+            ConditionValue::Value(value, _) => {
+                let boolean = boolean_of(value);
+                if self.is_criterion {
+                    return Ok(match op {
+                        "=" if boolean.is_none() => None,
+                        _ => Some(known_other(op)),
+                    });
+                }
+                if let Some(boolean) = boolean {
+                    (sql(holds(op, false.cmp(&boolean))), Ordering::Less)
+                } else if is_number(value) {
+                    let value = single(value).f64(value_format)?;
+                    let blank = 0.0_f64.partial_cmp(&value).ok_or("Not a number")?;
+                    (sql(holds(op, blank)), Ordering::Greater)
+                } else {
+                    return Ok(None);
+                }
+            }
+            ConditionValue::Columns(numbers, _)
+                if column_types
+                    .get(numbers.trim())
+                    .is_some_and(ColumnType::is_numeric) =>
+            {
+                validate_sql_identifier(numbers.trim())?;
+                let blank = format!("0 {op} COALESCE({}, 0)", numbers.trim());
+                (blank, Ordering::Greater)
+            }
+            _ => return Ok(None),
+        };
+        Ok(Some(format!(
+            "CASE WHEN {} THEN {blank} ELSE {} END",
+            CellTypes::unmarked(&column).is_blank,
+            sql(holds(op, text))
+        )))
+    }
+
     /// The SQL that compares two columns, either of which may hold blank cells. Two blank cells
     /// are equal, and one is `""` or 0 next to a cell that is not.
     fn columns_with_blanks(
@@ -1068,7 +1140,7 @@ impl Condition {
             return Ok(None);
         }
         let blank = match (column_types.get(lhs.trim()), column_types.get(rhs.trim())) {
-            (Some(ColumnType::Text), Some(ColumnType::Text)) => "''",
+            (Some(lhs), Some(rhs)) if lhs.is_text() && rhs.is_text() => "''",
             (Some(lhs), Some(rhs)) if lhs.is_numeric() && rhs.is_numeric() => "0",
             _ => return Ok(None),
         };
@@ -1479,6 +1551,56 @@ mod tests {
             ConditionValue::new_condition(Condition::new(column("t"), "=", text("a"))),
         );
         assert_eq!(sql(nested), "(n IS NOT NULL) AND (UPPER(t) = UPPER('a'))");
+    }
+
+    #[test]
+    fn a_text_alone_is_never_equal_to_a_number() {
+        let types = HashMap::from([
+            ("t".to_string(), ColumnType::OnlyText),
+            ("n".to_string(), ColumnType::Double),
+        ]);
+        let sql = |condition: Condition| {
+            let sql = condition.condition(&types, &ValueFormat::default());
+            sql.unwrap_or_else(|e| e.to_string())
+        };
+        let column = |name: &str| ConditionValue::new_columns(name, false);
+        let value = |value: Value| ConditionValue::new_value(value, false);
+        // What the comparison is of a blank cell and of a text
+        let blank_and_text = |blank: &str, text: &str| {
+            format!("CASE WHEN t IS NULL OR t = '' THEN {blank} ELSE {text} END")
+        };
+        for (op, number, blank, text) in [
+            ("=", 7, "FALSE", "FALSE"),
+            ("=", 0, "TRUE", "FALSE"),
+            ("<>", 7, "TRUE", "TRUE"),
+            (">", 7, "FALSE", "TRUE"),
+            ("<", 7, "TRUE", "FALSE"),
+        ] {
+            let condition = Condition::new(column("t"), op, value(Value::I32(number)));
+            assert_eq!(sql(condition), blank_and_text(blank, text), "{op}{number}");
+        }
+        assert_eq!(
+            sql(Condition::new(value(Value::I32(7)), "<", column("t"))),
+            blank_and_text("FALSE", "TRUE")
+        );
+        assert_eq!(
+            sql(Condition::new(column("t"), "=", value(Value::Bool(true)))),
+            blank_and_text("FALSE", "FALSE")
+        );
+        assert_eq!(
+            sql(Condition::new(column("t"), ">", column("n"))),
+            blank_and_text("0 > COALESCE(n, 0)", "TRUE")
+        );
+        let text = || value(Value::String("7".to_string()));
+        assert_eq!(
+            sql(Condition::new(column("t"), "=", text())),
+            "UPPER(t) = UPPER('7')"
+        );
+        // A criterion takes the text "7" for 7, but no text is over 7.
+        let criterion = |op: &str| sql(Condition::criterion(column("t"), op, value(Value::I32(7))));
+        assert!(criterion("=").contains("CAST(TRIM(t) AS DOUBLE PRECISION) = 7"));
+        assert_eq!(criterion("<>"), "TRUE");
+        assert_eq!(criterion(">"), "FALSE");
     }
 
     #[test]

@@ -9,7 +9,12 @@
 /// don't need to depend on datafusion-specific types.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ColumnType {
+    /// Text. A cell that reads as a number may have been one: a column of numbers and text is stored
+    /// as text.
     Text,
+    /// Text, where every cell is known to be one. As in Excel, `7` is never equal to its `"7"`, and
+    /// its cells are not in a total.
+    OnlyText,
     Integer,
     BigInt,
     Float,
@@ -24,7 +29,12 @@ impl ColumnType {
     /// Returns true if the type should not be uppercased in SQL comparisons.
     /// Only Text types should be uppercased for case-insensitive comparisons.
     pub fn is_non_text_type(&self) -> bool {
-        !matches!(self, ColumnType::Text)
+        !self.is_text()
+    }
+
+    /// Whether the cells are stored as text.
+    pub fn is_text(&self) -> bool {
+        matches!(self, ColumnType::Text | ColumnType::OnlyText)
     }
 
     /// Returns true if this column type is numeric and suitable for aggregate

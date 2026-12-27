@@ -55,6 +55,12 @@ use std::error::Error;
 /// - [`delete_row`](Self::delete_row) - Delete a row by ID
 #[async_trait]
 pub trait CodcelTable: Send + Sync {
+    /// Whether every cell of `column` is a text, also one that reads as a number. An exact lookup of
+    /// a number then finds none: pass [`NO_MATCH_LOOKUP_VALUE`](crate::table_constants::NO_MATCH_LOOKUP_VALUE).
+    fn is_only_text(&self, _column: &str) -> bool {
+        false
+    }
+
     /// Performs a vertical lookup similar to Excel's VLOOKUP function.
     ///
     /// Searches for a value in the first column of a range (or specified search column)

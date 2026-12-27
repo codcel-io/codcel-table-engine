@@ -24,6 +24,11 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ### Added
 
+- `ColumnType::OnlyText`, a column whose cells are all text. A number or a boolean is not equal to any
+  of them, as in Excel: the text `"7"` is not 7. A criterion (`SUMIF(A:A,7)`) still finds it.
+  `ColumnType::is_text` is true of both types of text.
+- `CodcelTable::is_only_text` tells whether a column is one, and `NO_MATCH_LOOKUP_VALUE` is what an exact
+  lookup of a number passes for it.
 - `ConditionValue::TypedColumn`, a column of text with marked numbers and booleans, which a
   condition compares by the type of each cell, as Excel does.
 - `table_functions::typed_cell` and its marks `*N*` and `*B*`, for a number or a

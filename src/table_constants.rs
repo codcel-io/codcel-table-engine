@@ -13,6 +13,10 @@
 /// text: a blank finds a blank cell, which an empty text does not.
 pub const BLANK_LOOKUP_VALUE: &str = "\0";
 
+/// The lookup value that an exact lookup passes for a number or a boolean in a column whose cells are
+/// all text (`CodcelTable::is_only_text`): no cell is equal to it.
+pub const NO_MATCH_LOOKUP_VALUE: &str = "\u{1}";
+
 /// Exact match mode for XLOOKUP/XMATCH operations.
 ///
 /// When used, the lookup will only return a result if an exact match is found.
