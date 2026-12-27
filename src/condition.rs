@@ -231,6 +231,15 @@ impl ConditionValue {
     ///
     /// A [`ConditionValue::Value`] variant.
     pub fn new_value(value: Value, is_case_sensitive: bool) -> ConditionValue {
+        // `INDEX` of a column gives its row as a list of one value.
+        let value = match value {
+            Value::VecValue(mut cells) | Value::OptionVecValue(Some(mut cells))
+                if cells.len() == 1 =>
+            {
+                cells.remove(0)
+            }
+            value => value,
+        };
         ConditionValue::Value(value, is_case_sensitive)
     }
 
@@ -2046,6 +2055,18 @@ mod tests {
 
         let result = condition_value.value(&column_types, &value_format).unwrap();
         assert_eq!(result, "column1, column2");
+    }
+
+    #[test]
+    fn a_list_of_one_value_is_that_value() {
+        let column = ConditionValue::new_columns("c2", false);
+        let list = |cells| ConditionValue::new_value(Value::VecValue(cells), false);
+        let sql = |value| {
+            Condition::new(column.clone(), "=", value)
+                .condition(&HashMap::new(), &create_value_format())
+        };
+        assert_eq!(sql(list(vec![Value::I32(12)])).unwrap(), "UPPER(c2) = 12");
+        assert!(sql(list(vec![Value::I32(12), Value::I32(13)])).is_err());
     }
 
     #[test]

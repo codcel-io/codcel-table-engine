@@ -11,6 +11,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 - A column of numbers compared with text follows Excel: `FILTER(B:B, B:B<>"")`
   keeps the numbers and `B:B=""` finds the blank cells. Both found no rows.
+- A condition takes a list of one value, which `INDEX` gives:
+  `FILTER(B:B, B:B=INDEX(B:B,3))` failed.
 - Conditions combined in a condition keep their brackets:
   `(A:A="x")*((B:B>1)+(C:C>1))` was read as `(A AND B) OR C`.
 - A blank cell in a condition is 0, `""` or `FALSE`, as in Excel: `B:B=0` and
