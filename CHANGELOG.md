@@ -25,8 +25,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 ### Added
 
 - `CodcelTable::totals_by_value`, the rows of a table counted and added up for each value of one or more
-  columns, for `SUMIF`, `COUNTIF`, `AVERAGEIF`, `SUMIFS`, `COUNTIFS` and `AVERAGEIFS`, and
-  `value_totals::totals_by_value_query`, its SQL. An engine without it returns `None`.
+  columns, for `SUMIF`, `COUNTIF`, `AVERAGEIF`, `SUMIFS`, `COUNTIFS`, `AVERAGEIFS`, `MAXIFS` and
+  `MINIFS`, and `value_totals::totals_by_value_query`, its SQL. An engine without it returns `None`.
 - `ColumnType::OnlyText`, a column whose cells are all text. A number or a boolean is not equal to any
   of them, as in Excel: the text `"7"` is not 7. A criterion (`SUMIF(A:A,7)`) still finds it.
   `ColumnType::is_text` is true of both types of text.

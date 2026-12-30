@@ -462,9 +462,9 @@ pub trait CodcelTable: Send + Sync {
     }
 
     /// The rows counted and added up for each value of `columns` together, for SUMIF, COUNTIF,
-    /// AVERAGEIF, SUMIFS, COUNTIFS and AVERAGEIFS: a list for each with the values, the number of
-    /// rows, and the number of cells in `total` that are not blank with their total. Each column is
-    /// there once, with the conditions of the function on it. For these the list gives what the
+    /// AVERAGEIF, SUMIFS, COUNTIFS, AVERAGEIFS, MAXIFS and MINIFS: a list for each with the values,
+    /// the number of rows, and the number of cells in `total` that are not blank with their total, the
+    /// least and the greatest. When one of them is an error (NaN) the total is too. Each column is there once, with the conditions of the function on it. For these the list gives what the
     /// table's rows give, and for any condition on a column without them (see
     /// [`totals_by_value_query`](crate::value_totals::totals_by_value_query)).
     ///

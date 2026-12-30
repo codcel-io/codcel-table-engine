@@ -4,9 +4,9 @@
 // This file is part of Codcel (https://codcel.io).
 // See LICENSE-MIT and LICENSE-APACHE in the project root.
 
-//! The query for SUMIF, COUNTIF, AVERAGEIF, SUMIFS, COUNTIFS and AVERAGEIFS of a table: the rows
-//! counted and added up for each value of the columns with a condition, so that the functions
-//! themselves still decide which values meet the conditions.
+//! The query for SUMIF, COUNTIF, AVERAGEIF, SUMIFS, COUNTIFS, AVERAGEIFS, MAXIFS and MINIFS of a
+//! table: the rows counted and added up for each value of the columns with a condition, so that the
+//! functions themselves still decide which values meet the conditions.
 //!
 //! A column can have as many values as rows. Rows that are known to meet the condition, or known not
 //! to, are then put together under one value that does the same.
@@ -35,9 +35,13 @@ pub struct ConditionColumn<'a> {
     pub conditions: &'a [Value],
 }
 
+/// The number of cells after the values in a row of [`totals_by_value_query`].
+pub const TOTAL_CELLS: usize = 5;
+
 /// The query with a row for each value of the columns together: the values, the number of rows, and
-/// the number of cells of `total` that are not blank with their total. `total` and `table` are quoted
-/// already. Without `total` the last two are 0 and NULL.
+/// the number of cells of `total` that are not blank with their total, the least and the greatest.
+/// `total` and `table` are quoted already. Without `total` these are 0 and NULL. When one of the cells
+/// is NaN, an error, their total is too, but the least and the greatest may not be.
 ///
 /// The rows of the result give the same count and total for the conditions as the table's do. A value
 /// that is NULL is for blank cells, or for others that do the same for the column's conditions.
@@ -96,8 +100,8 @@ pub fn totals_by_value_query(
     }
     let total = double(total.unwrap_or("NULL"));
     format!(
-        "SELECT {}, {}, {}, SUM(codcel_total) FROM (SELECT {}, {total} AS codcel_total FROM {table}) \
-         AS codcel_rows GROUP BY {}",
+        "SELECT {}, {}, {}, SUM(codcel_total), MIN(codcel_total), MAX(codcel_total) \
+         FROM (SELECT {}, {total} AS codcel_total FROM {table}) AS codcel_rows GROUP BY {}",
         values.join(", "),
         double("COUNT(*)"),
         double("COUNT(codcel_total)"),
