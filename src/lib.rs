@@ -16,6 +16,7 @@
 //! - [`searchable`] - Traits and functions for searching and sorting collections.
 //! - [`table_constants`] - Constants for match modes and search modes used in lookup operations.
 //! - [`table_functions`] - Type definitions for custom table functions.
+//! - [`value_totals`] - The query for SUMIF and COUNTIF.
 //! - [`column_type`] - Abstract column type enumeration for cross-backend compatibility.
 
 pub mod codcel_table;
@@ -26,3 +27,4 @@ pub mod searchable;
 pub mod sql_modifiers;
 pub mod table_constants;
 pub mod table_functions;
+pub mod value_totals;

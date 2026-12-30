@@ -461,6 +461,26 @@ pub trait CodcelTable: Send + Sync {
             .await
     }
 
+    /// The rows counted and added up for each value of `column`, for SUMIF and COUNTIF: a list with
+    /// the value, the number of rows and the total of their cells in `total` for each. For
+    /// `condition`, the condition of the function, they give what the table's rows give (see
+    /// [`totals_by_value_query`](crate::value_totals::totals_by_value_query)).
+    ///
+    /// `None` when the engine cannot tell, for one of these columns or at all: the caller then reads
+    /// the cells. That is what the default implementation returns.
+    #[allow(clippy::too_many_arguments)]
+    async fn totals_by_value(
+        &self,
+        _column: &str,
+        _total: Option<&str>,
+        _condition: &Value,
+        _table_functions: &TableFunctions,
+        _input: &Input,
+        _value_format: &ValueFormat,
+    ) -> Result<Option<Vec<Vec<Value>>>, Box<dyn Error + Send + Sync>> {
+        Ok(None)
+    }
+
     /// Performs an extended lookup with SQL pushdown modifiers.
     ///
     /// Default implementation ignores modifiers and delegates to [`x_lookup`](Self::x_lookup).
