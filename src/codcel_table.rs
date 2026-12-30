@@ -461,19 +461,19 @@ pub trait CodcelTable: Send + Sync {
             .await
     }
 
-    /// The rows counted and added up for each value of `column`, for SUMIF and COUNTIF: a list with
-    /// the value, the number of rows and the total of their cells in `total` for each. For
-    /// `condition`, the condition of the function, they give what the table's rows give (see
+    /// The rows counted and added up for each value of `columns` together, for SUMIF, COUNTIF,
+    /// AVERAGEIF, SUMIFS, COUNTIFS and AVERAGEIFS: a list for each with the values, the number of
+    /// rows, and the number of cells in `total` that are not blank with their total. Each column is
+    /// there once, with the conditions of the function on it. For these the list gives what the
+    /// table's rows give, and for any condition on a column without them (see
     /// [`totals_by_value_query`](crate::value_totals::totals_by_value_query)).
     ///
     /// `None` when the engine cannot tell, for one of these columns or at all: the caller then reads
     /// the cells. That is what the default implementation returns.
-    #[allow(clippy::too_many_arguments)]
     async fn totals_by_value(
         &self,
-        _column: &str,
+        _columns: &[(&str, Vec<Value>)],
         _total: Option<&str>,
-        _condition: &Value,
         _table_functions: &TableFunctions,
         _input: &Input,
         _value_format: &ValueFormat,

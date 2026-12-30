@@ -4,8 +4,9 @@
 // This file is part of Codcel (https://codcel.io).
 // See LICENSE-MIT and LICENSE-APACHE in the project root.
 
-//! The query for SUMIF and COUNTIF of a table: the rows counted and added up for each value of a
-//! column, so that the functions themselves still decide which values meet the condition.
+//! The query for SUMIF, COUNTIF, AVERAGEIF, SUMIFS, COUNTIFS and AVERAGEIFS of a table: the rows
+//! counted and added up for each value of the columns with a condition, so that the functions
+//! themselves still decide which values meet the conditions.
 //!
 //! A column can have as many values as rows. Rows that are known to meet the condition, or known not
 //! to, are then put together under one value that does the same.
@@ -25,65 +26,121 @@ enum Known {
     Text(String, bool),
 }
 
-/// The query with a row for each value of `column`: the value, the number of rows and the total of
-/// their cells in `total`, or NULL without one. The columns and the table are quoted already, and
-/// `column_type` is that of `column`.
+/// A column that a function compares with its conditions.
+pub struct ConditionColumn<'a> {
+    /// The column's name, quoted already.
+    pub name: String,
+    pub column_type: &'a ColumnType,
+    /// The conditions on the column. Without any, the query keeps every value apart.
+    pub conditions: &'a [Value],
+}
+
+/// The query with a row for each value of the columns together: the values, the number of rows, and
+/// the number of cells of `total` that are not blank with their total. `total` and `table` are quoted
+/// already. Without `total` the last two are 0 and NULL.
 ///
-/// `condition` is the condition of a SUMIF or COUNTIF. The rows of the result give the same count and
-/// total for it as the table's do. A row without a value is for blank cells, or for others that do the
-/// same for the condition.
+/// The rows of the result give the same count and total for the conditions as the table's do. A value
+/// that is NULL is for blank cells, or for others that do the same for the column's conditions.
 pub fn totals_by_value_query(
-    column: &str,
-    column_type: &ColumnType,
+    columns: &[ConditionColumn],
     total: Option<&str>,
     table: &str,
-    condition: &Value,
     value_format: &ValueFormat,
 ) -> String {
-    let double = |cell: &str| format!("CAST({cell} AS DOUBLE PRECISION)");
-    let cell = if column_type.is_numeric() {
-        double(column)
-    } else {
-        column.to_string()
-    };
-    let total = double(total.unwrap_or("NULL"));
-    let rows = "CAST(COUNT(*) AS DOUBLE PRECISION), SUM(codcel_total)";
-    match known(condition, value_format) {
-        Some(Known::Number(operator, number)) if column_type.is_numeric() => {
-            // The least cell of those that meet the condition does too, and so for the others.
-            // #N/A is stored as NaN, which a database takes for the greatest number.
-            let not_an_error = if operator.starts_with('>') {
-                format!(" AND {cell} <= {:e}", f64::MAX)
-            } else {
-                String::new()
-            };
-            let number = format!("CAST('{number:e}' AS DOUBLE PRECISION)");
-            format!(
-                "SELECT MIN(codcel_value) AS {column}, {rows} FROM (SELECT {cell} AS codcel_value, \
-                 {cell} {operator} {number}{not_an_error} AS codcel_met, {total} AS codcel_total \
-                 FROM {table}) AS codcel_rows GROUP BY codcel_met"
-            )
-        }
-        known => {
-            let value = match known {
-                Some(Known::Text(text, is_whole)) if column_type.is_text() => {
-                    let text = text.replace('\'', "''");
-                    let found = if is_whole {
-                        format!("UPPER({column}) = '{text}'")
-                    } else {
-                        format!("STRPOS(UPPER({column}), '{text}') > 0")
-                    };
+    let (mut values, mut cells, mut groups) = (Vec::new(), Vec::new(), Vec::new());
+    for (index, column) in columns.iter().enumerate() {
+        let name = &column.name;
+        let known: Option<Vec<Known>> = column
+            .conditions
+            .iter()
+            .map(|condition| known(condition, value_format))
+            .collect();
+        let known = known.filter(|known| !known.is_empty()).unwrap_or_default();
+        let value = format!("codcel_value{index}");
+        if column.column_type.is_numeric() {
+            let cell = double(name);
+            let met: Vec<String> = known
+                .iter()
+                .filter_map(|known| number_met(&cell, known))
+                .collect();
+            cells.push(format!("{cell} AS {value}"));
+            if met.is_empty() || met.len() < known.len() {
+                values.push(format!("{value} AS {name}"));
+                groups.push(value);
+                continue;
+            }
+            // The least cell of those that meet the same conditions meets them too.
+            values.push(format!("MIN({value}) AS {name}"));
+            for (condition, met) in met.into_iter().enumerate() {
+                let group = format!("codcel_met{index}_{condition}");
+                cells.push(format!("{met} AS {group}"));
+                groups.push(group);
+            }
+        } else {
+            let found: Vec<String> = known
+                .iter()
+                .filter_map(|known| text_found(name, known))
+                .collect();
+            let cell =
+                if !column.column_type.is_text() || found.is_empty() || found.len() < known.len() {
+                    name.clone()
+                } else {
                     // A cell that starts with * may be a formula's, whose text is not known here.
-                    format!("CASE WHEN {found} OR {column} LIKE '*%' THEN {column} END")
-                }
-                _ => cell,
-            };
-            format!(
-                "SELECT codcel_value AS {column}, {rows} FROM (SELECT {value} AS codcel_value, \
-                 {total} AS codcel_total FROM {table}) AS codcel_rows GROUP BY codcel_value"
-            )
+                    let found = found.join(" OR ");
+                    format!("CASE WHEN {found} OR {name} LIKE '*%' THEN {name} END")
+                };
+            cells.push(format!("{cell} AS {value}"));
+            values.push(format!("{value} AS {name}"));
+            groups.push(value);
         }
     }
+    let total = double(total.unwrap_or("NULL"));
+    format!(
+        "SELECT {}, {}, {}, SUM(codcel_total) FROM (SELECT {}, {total} AS codcel_total FROM {table}) \
+         AS codcel_rows GROUP BY {}",
+        values.join(", "),
+        double("COUNT(*)"),
+        double("COUNT(codcel_total)"),
+        cells.join(", "),
+        groups.join(", ")
+    )
+}
+
+/// Whether the rows of a column of this type can be put together by value. A cell of another type
+/// may be an error.
+pub fn can_total_by(column_type: &ColumnType) -> bool {
+    column_type.is_numeric() || column_type.is_text() || matches!(column_type, ColumnType::Boolean)
+}
+
+fn double(cell: &str) -> String {
+    format!("CAST({cell} AS DOUBLE PRECISION)")
+}
+
+/// Whether the number `cell` meets a condition that compares numbers.
+fn number_met(cell: &str, known: &Known) -> Option<String> {
+    let Known::Number(operator, number) = known else {
+        return None;
+    };
+    let met = format!("{cell} {operator} {}", double(&format!("'{number:e}'")));
+    // #N/A is stored as NaN, which a database takes for the greatest number.
+    Some(if operator.starts_with('>') {
+        format!("({met} AND {cell} <= {:e})", f64::MAX)
+    } else {
+        met
+    })
+}
+
+/// Whether the text of `column` can be equal to the value of a condition that compares text.
+fn text_found(column: &str, known: &Known) -> Option<String> {
+    let Known::Text(text, is_whole) = known else {
+        return None;
+    };
+    let text = text.replace('\'', "''");
+    Some(if *is_whole {
+        format!("UPPER({column}) = '{text}'")
+    } else {
+        format!("STRPOS(UPPER({column}), '{text}') > 0")
+    })
 }
 
 /// What `condition` says of the rows. `None` when each value has to be looked at.
@@ -171,23 +228,59 @@ mod tests {
 
     #[test]
     fn the_query_has_a_row_for_each_value_that_matters() {
-        let query = |column_type, condition: &str, total| {
-            let condition = Value::String(condition.to_string());
-            let format = ValueFormat::default();
-            totals_by_value_query("c1", &column_type, total, "t", &condition, &format)
+        let query = |column_type, conditions: &[&str], total| {
+            let conditions: Vec<Value> = conditions
+                .iter()
+                .map(|condition| Value::String(condition.to_string()))
+                .collect();
+            let column = ConditionColumn {
+                name: "c1".to_string(),
+                column_type: &column_type,
+                conditions: &conditions,
+            };
+            totals_by_value_query(&[column], total, "t", &ValueFormat::default())
         };
-        let sql = query(ColumnType::Text, "it's", Some("c2"));
+        let sql = query(ColumnType::Text, &["it's"], Some("c2"));
         assert!(sql.contains("CASE WHEN UPPER(c1) = 'IT''S' OR c1 LIKE '*%' THEN c1 END"));
         assert!(sql.contains("CAST(c2 AS DOUBLE PRECISION) AS codcel_total"));
-        assert!(sql.ends_with("GROUP BY codcel_value"));
-        let sql = query(ColumnType::OnlyText, "b*", None);
-        assert!(sql.contains("STRPOS(UPPER(c1), 'B') > 0"));
+        assert!(sql.ends_with("GROUP BY codcel_value0"));
+        let sql = query(ColumnType::OnlyText, &["b*", "<>Bath"], None);
+        assert!(sql.contains("STRPOS(UPPER(c1), 'B') > 0 OR UPPER(c1) = 'BATH' OR"));
         assert!(sql.contains("CAST(NULL AS DOUBLE PRECISION)"));
-        let sql = query(ColumnType::Double, ">5", None);
+        let sql = query(ColumnType::Double, &[">5", "<9"], None);
         assert!(sql.contains("> CAST('5e0' AS DOUBLE PRECISION) AND"));
-        assert!(sql.ends_with("GROUP BY codcel_met"));
+        assert!(sql.contains("SELECT MIN(codcel_value0) AS c1, "));
+        assert!(sql.ends_with("GROUP BY codcel_met0_0, codcel_met0_1"));
         // A number is not looked for in text by its characters: "7.0" is 7.
-        assert!(query(ColumnType::Text, "7", None).contains("SELECT c1 AS codcel_value"));
-        assert!(query(ColumnType::Double, "x", None).ends_with("GROUP BY codcel_value"));
+        for (column_type, conditions) in [
+            (ColumnType::Text, vec!["7"]),
+            (ColumnType::Text, vec!["Bath", "7"]),
+            (ColumnType::Double, vec!["x"]),
+            (ColumnType::Double, vec![">5", "x"]),
+            (ColumnType::Boolean, vec!["Bath"]),
+            (ColumnType::Text, vec![]),
+        ] {
+            let sql = query(column_type, &conditions, None);
+            assert!(sql.starts_with("SELECT codcel_value0 AS c1, "), "{sql}");
+            assert!(sql.ends_with("GROUP BY codcel_value0"), "{sql}");
+            assert!(!sql.contains("CASE"), "{sql}");
+        }
+    }
+
+    #[test]
+    fn several_columns_are_grouped_together() {
+        let column = |name: &str, column_type, conditions| ConditionColumn {
+            name: name.to_string(),
+            column_type,
+            conditions,
+        };
+        let (bath, five) = (Value::String("Bath".to_string()), Value::I32(5));
+        let columns = [
+            column("c1", &ColumnType::Text, std::slice::from_ref(&bath)),
+            column("c2", &ColumnType::Double, std::slice::from_ref(&five)),
+        ];
+        let sql = totals_by_value_query(&columns, Some("c2"), "t", &ValueFormat::default());
+        assert!(sql.starts_with("SELECT codcel_value0 AS c1, MIN(codcel_value1) AS c2, "));
+        assert!(sql.ends_with("GROUP BY codcel_value0, codcel_met1_0"));
     }
 }
