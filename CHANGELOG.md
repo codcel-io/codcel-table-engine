@@ -9,6 +9,8 @@ SPDX-License-Identifier: MIT OR Apache-2.0
 
 ### Fixed
 
+- A condition takes a blank cell as the value to compare with: `FILTER(A:A,B:B>C1)` with a blank `C1` was `#VALUE!`. It
+  is 0, `FALSE` or `""`, whichever the other cell has. An error as the value is the result, not `#VALUE!`.
 - A column of numbers compared with text follows Excel: `FILTER(B:B, B:B<>"")`
   keeps the numbers and `B:B=""` finds the blank cells. Both found no rows.
 - A condition takes a list of one value, which `INDEX` gives:
@@ -21,9 +23,12 @@ SPDX-License-Identifier: MIT OR Apache-2.0
   cell by its type, as Excel does: a cell that looks like a number is one. A numeric condition was a
   cast error when the column had a text.
 - `AVERAGE` over several columns of whole numbers is no longer rounded down.
+- A condition on text such as `nan`, `inf` or `infinity` compares text. It was read as a number.
 
 ### Added
 
+- `SqlModifiers::arranged`, which does the `SORT` and `UNIQUE` of a query's rows as Excel does, with
+  `sorts_in_query` and `limits_in_query` for what the query still does itself.
 - `CodcelTable::totals_by_value`, the rows of a table counted and added up for each value of one or more
   columns, for `SUMIF`, `COUNTIF`, `AVERAGEIF`, `SUMIFS`, `COUNTIFS`, `AVERAGEIFS`, `MAXIFS` and
   `MINIFS`, and `value_totals::totals_by_value_query`, its SQL. An engine without it returns `None`.

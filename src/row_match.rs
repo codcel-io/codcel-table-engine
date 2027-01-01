@@ -73,7 +73,7 @@ pub fn typed_value(text: &str, decimal_separator: &str) -> Value {
 mod tests {
     use super::*;
 
-    /// Excel's results (codcel-tests/approximate-lookups, `WideMatch...`).
+    /// Excel's results (approximate-lookups, `WideMatch...`).
     #[test]
     fn approximate_matches_need_no_order() {
         let format = ValueFormat::from_language("en-US");
@@ -94,7 +94,7 @@ mod tests {
         assert_eq!(found, Some(6));
     }
 
-    /// Excel's results (codcel-tests/crud-rows).
+    /// Excel's results (crud-rows).
     #[test]
     fn nearest_cells_are_excel_s() {
         let format = ValueFormat::from_language("en-US");

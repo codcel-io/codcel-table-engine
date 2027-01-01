@@ -21,13 +21,13 @@
 /// ```
 /// use codcel_table_engine::sql_modifiers::{SqlModifiers, SqlAggregate};
 ///
-/// // SORT(FILTER(...), 2, -1) → ORDER BY col2 DESC
+/// // SORT(FILTER(...), 2, -1) → sorted by the second column, descending (see `arranged`)
 /// let modifiers = SqlModifiers {
 ///     order_by: Some(vec![(2, true)]),
 ///     ..Default::default()
 /// };
 ///
-/// // UNIQUE(FILTER(...)) → SELECT DISTINCT
+/// // UNIQUE(FILTER(...)) → each row once (see `arranged`)
 /// let modifiers = SqlModifiers {
 ///     distinct: true,
 ///     ..Default::default()
@@ -40,6 +40,7 @@
 /// };
 /// ```
 use codcel_calculation_engine::arithmetic_base::{count, counta, max, min, sum};
+use codcel_calculation_engine::array_base::{sort, unique};
 use codcel_calculation_engine::excel_error::{err_to_box, ExcelError};
 use codcel_calculation_engine::lookup_reference_base::if_empty_or_no_match;
 use codcel_calculation_engine::statistical_base::average;
@@ -52,7 +53,7 @@ pub struct SqlModifiers {
     /// ORDER BY clause: Vec of (column_index_1_based, descending).
     /// Maps from Excel SORT parameters to SQL ORDER BY.
     pub order_by: Option<Vec<(usize, bool)>>,
-    /// When true, use SELECT DISTINCT instead of SELECT.
+    /// When true, each row is returned once.
     /// Maps from Excel UNIQUE function.
     pub distinct: bool,
     /// Aggregate function to apply to selected columns.
@@ -70,6 +71,60 @@ impl SqlModifiers {
             && !self.distinct
             && self.aggregate.is_none()
             && self.limit_offset.is_none()
+    }
+
+    /// Whether the query sorts the rows: only to find the largest or smallest numbers, for which it
+    /// has a limit. [`arranged`](Self::arranged) does a SORT, as a database has its own order of text, and of rows
+    /// that are equal.
+    pub fn sorts_in_query(&self) -> bool {
+        self.order_by.is_some() && self.limit_offset.is_some()
+    }
+
+    /// Whether the query has the limit. That of distinct rows comes after UNIQUE, which
+    /// [`arranged`](Self::arranged) does.
+    pub fn limits_in_query(&self) -> bool {
+        self.limit_offset.is_some() && !self.distinct
+    }
+
+    /// The rows of a query with its SORT and UNIQUE done, as Excel does them: text in any case is equal,
+    /// numbers come before text and logical values after it, blank cells are last, and equal rows stay in
+    /// the order of the table.
+    ///
+    /// # Errors
+    /// `#VALUE!` for a column to sort by that the rows do not have.
+    pub fn arranged(
+        &self,
+        rows: Value,
+        value_format: &ValueFormat,
+    ) -> Result<Value, Box<dyn Error + Send + Sync>> {
+        let rows = match &self.order_by {
+            Some(order) if !self.sorts_in_query() => {
+                let keys = order.iter().map(|&(column, _)| {
+                    i32::try_from(column).map_or(Value::Error(ExcelError::Value), Value::I32)
+                });
+                let orders = order
+                    .iter()
+                    .map(|&(_, descending)| Value::I32(if descending { -1 } else { 1 }));
+                sort(
+                    rows,
+                    Value::VecValue(keys.collect()),
+                    Value::VecValue(orders.collect()),
+                    Value::None,
+                    value_format,
+                )?
+            }
+            _ => rows,
+        };
+        if !self.distinct {
+            return Ok(rows);
+        }
+        let unique = unique(rows, Value::None, Value::None, value_format)?;
+        Ok(match (unique, self.limit_offset) {
+            (Value::AreaValue(rows), Some((limit, offset))) => {
+                Value::AreaValue(rows.into_iter().skip(offset).take(limit).collect())
+            }
+            (unique, _) => unique,
+        })
     }
 }
 
@@ -306,6 +361,69 @@ impl SqlAggregate {
 mod tests {
     use super::*;
     use codcel_calculation_engine::lookup_reference_base::filter_without_if_empty;
+
+    /// SORT and UNIQUE of rows, in the order and with the equal rows that Excel has.
+    #[test]
+    fn rows_are_arranged_as_in_excel() {
+        let format = ValueFormat::from_language("en-US");
+        let text = |text: &str| Value::String(text.to_string());
+        let rows = || {
+            Value::AreaValue(vec![
+                vec![text("bob"), Value::I32(1)],
+                vec![text("Ann"), Value::I32(2)],
+                vec![Value::None, Value::I32(1)],
+                vec![Value::I32(7), Value::I32(2)],
+                vec![text("ANN"), Value::I32(2)],
+            ])
+        };
+        let first = |modifiers: &SqlModifiers| match modifiers.arranged(rows(), &format).unwrap() {
+            Value::AreaValue(rows) => rows.iter().map(|row| row[0].clone()).collect::<Vec<_>>(),
+            other => panic!("{other:?}"),
+        };
+        let by = |order: Vec<(usize, bool)>| SqlModifiers {
+            order_by: Some(order),
+            ..Default::default()
+        };
+        assert_eq!(
+            first(&by(vec![(1, false)])),
+            [
+                Value::I32(7),
+                text("Ann"),
+                text("ANN"),
+                text("bob"),
+                Value::None
+            ]
+        );
+        assert_eq!(
+            first(&by(vec![(1, true)])),
+            [
+                text("bob"),
+                text("Ann"),
+                text("ANN"),
+                Value::I32(7),
+                Value::None
+            ]
+        );
+        assert_eq!(
+            first(&by(vec![(2, true)])),
+            [
+                text("Ann"),
+                Value::I32(7),
+                text("ANN"),
+                text("bob"),
+                Value::None
+            ]
+        );
+        let distinct = SqlModifiers {
+            distinct: true,
+            ..by(vec![(2, true), (1, false)])
+        };
+        assert_eq!(
+            first(&distinct),
+            [Value::I32(7), text("Ann"), text("bob"), Value::None]
+        );
+        assert!(by(vec![(3, true)]).arranged(rows(), &format).is_err());
+    }
 
     /// Excel's results of each aggregate around a FILTER that keeps nothing.
     #[test]

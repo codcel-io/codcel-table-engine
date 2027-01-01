@@ -36,6 +36,7 @@
 use crate::column_type::ColumnType;
 use crate::table_functions::{BOOLEAN_MARK, NUMBER_MARK};
 use codcel_calculation_engine::date_time_base::{date_time_to_excel, time_to_excel};
+use codcel_calculation_engine::excel_error::err_to_box;
 use codcel_calculation_engine::value::Value;
 use codcel_calculation_engine::value_format::ValueFormat;
 use std::cmp::Ordering;
@@ -516,11 +517,8 @@ impl ConditionValue {
                         }
                     }
                     Value::Time(val) => Ok(time_to_excel(val)?.to_string()),
-                    Value::Error(e) => Err(format!(
-                        "Excel error {} is not supported in a Condition Value",
-                        e.display()
-                    )
-                    .into()),
+                    // Every row compared with an error is that error.
+                    Value::Error(e) => Err(err_to_box(*e)),
                 }
             }
             ConditionValue::Columns(columns, is_case_sensitive) => {
@@ -852,6 +850,10 @@ impl Condition {
         // Validate operator to prevent SQL injection
         validate_sql_operator(&self.op)?;
 
+        if let Some(condition) = self.without_blank_value(column_types) {
+            return condition.condition(column_types, value_format);
+        }
+
         if let Some(sql) = self.typed_comparison(column_types, value_format)? {
             return Ok(sql);
         }
@@ -883,6 +885,47 @@ enum Blank {
 }
 
 impl Condition {
+    /// The condition with the value that a blank cell in it is: 0 next to a number, FALSE next to a
+    /// boolean and `""` next to text. `None` without a blank cell, and for a column of text, where
+    /// [`typed_comparison`](Self::typed_comparison) compares each cell by its type.
+    fn without_blank_value(&self, column_types: &HashMap<String, ColumnType>) -> Option<Condition> {
+        let is_value = |operand: &ConditionValue| matches!(operand, ConditionValue::Value(value, _) if is_blank(value));
+        let (other, is_right) = match (is_value(&self.lhs), is_value(&self.rhs)) {
+            (false, true) => (&self.lhs, true),
+            (true, false) => (&self.rhs, false),
+            _ => return None,
+        };
+        let number = Value::I32(0);
+        let value = match blank_operand(other) {
+            _ if self.is_criterion => number,
+            Some((_, Some(Blank::Number(_)))) => number,
+            Some((column, blank)) => match (blank, column_types.get(column)) {
+                (Some(_), _)
+                    if !matches!(other, ConditionValue::TypedColumn(_, TypedPart::Cell(_))) =>
+                {
+                    Value::String(String::new())
+                }
+                (None, Some(ColumnType::OnlyText)) => Value::String(String::new()),
+                (Some(_), _) => return None,
+                (None, Some(kind)) if kind.is_text() => return None,
+                (None, Some(ColumnType::Boolean)) => Value::Bool(false),
+                _ => number,
+            },
+            None => number,
+        };
+        let value = ConditionValue::new_value(value, false);
+        let (lhs, rhs) = if is_right {
+            (self.lhs.clone(), value)
+        } else {
+            (value, self.rhs.clone())
+        };
+        Some(Condition {
+            lhs,
+            rhs,
+            ..self.clone()
+        })
+    }
+
     /// The column this condition compares with a value, when the comparison is true of a blank
     /// cell in it. A blank cell is `""` next to text, 0 next to a number and FALSE next to a
     /// boolean.
@@ -1002,6 +1045,16 @@ impl Condition {
                 } else if let Some(boolean) = boolean_of(value) {
                     let (yes, no) = (known(true.cmp(&boolean)), known(false.cmp(&boolean)));
                     [no.clone(), less.clone(), yes, no, less]
+                } else if is_blank(value) {
+                    // It is 0, FALSE or "", as the cell is.
+                    let equal = known(Ordering::Equal);
+                    [
+                        equal.clone(),
+                        format!("{number} {op} 0"),
+                        greater,
+                        equal,
+                        format!("UPPER({column}) {op} ''"),
+                    ]
                 } else if is_number(value) {
                     let value = single(value).f64(value_format)?;
                     let blank = 0.0_f64.partial_cmp(&value).ok_or("Not a number")?;
@@ -1176,7 +1229,7 @@ impl Condition {
             return Ok(None);
         };
         let numeric = column_types.get(column).is_some_and(ColumnType::is_numeric);
-        if !numeric || text.trim().parse::<f64>().is_ok() {
+        if !numeric || text.trim().parse::<f64>().is_ok_and(f64::is_finite) {
             return Ok(None);
         }
         validate_sql_identifier(column)?;
@@ -1332,6 +1385,14 @@ fn boolean_of(value: &Value) -> Option<bool> {
         Value::Bool(boolean) | Value::OptionBool(Some(boolean)) => Some(*boolean),
         _ => None,
     }
+}
+
+/// Whether a value is that of a blank cell of no type.
+fn is_blank(value: &Value) -> bool {
+    matches!(
+        single(value),
+        Value::None | Value::OptionChronoDateTime(None) | Value::OptionTime(None)
+    )
 }
 
 fn is_number(value: &Value) -> bool {
@@ -1551,6 +1612,51 @@ mod tests {
             ConditionValue::new_condition(Condition::new(column("t"), "=", text("a"))),
         );
         assert_eq!(sql(nested), "(n IS NOT NULL) AND (UPPER(t) = UPPER('a'))");
+    }
+
+    /// A blank cell is 0, FALSE or `""`, whichever the cell it is compared with has.
+    #[test]
+    fn a_blank_cell_to_compare_with_is_one_of_the_same_type() {
+        let types = HashMap::from([
+            ("n".to_string(), ColumnType::Double),
+            ("b".to_string(), ColumnType::Boolean),
+            ("t".to_string(), ColumnType::Text),
+            ("o".to_string(), ColumnType::OnlyText),
+        ]);
+        let column = |name: &str| ConditionValue::new_columns(name, false);
+        let blank = || ConditionValue::new_value(Value::None, false);
+        let sql = |c: Condition| c.condition(&types, &create_value_format()).unwrap();
+        assert_eq!(sql(Condition::new(column("n"), ">", blank())), "n > 0");
+        assert_eq!(sql(Condition::new(blank(), "<", column("n"))), "0 < n");
+        assert_eq!(
+            sql(Condition::new(column("n"), "=", blank())),
+            "(n = 0 OR n IS NULL)"
+        );
+        assert_eq!(
+            sql(Condition::new(column("b"), "=", blank())),
+            "(b = false OR b IS NULL)"
+        );
+        assert_eq!(
+            sql(Condition::new(column("o"), "<>", blank())),
+            "UPPER(o) <> UPPER('')"
+        );
+        let typed = sql(Condition::new(column("t"), "=", blank()));
+        assert!(typed.contains("THEN TRUE WHEN"), "{typed}");
+        assert!(typed.ends_with("ELSE UPPER(t) = '' END"), "{typed}");
+    }
+
+    /// An error in the value compared with is the result, whatever the rows hold.
+    #[test]
+    fn a_condition_with_an_error_is_that_error() {
+        use codcel_calculation_engine::excel_error::ExcelError;
+        let types = HashMap::from([("n".to_string(), ColumnType::Double)]);
+        let error = ConditionValue::new_value(Value::Error(ExcelError::Na), false);
+        let condition = Condition::new(ConditionValue::new_columns("n", false), "=", error);
+        let result = condition.condition(&types, &create_value_format());
+        assert_eq!(
+            ExcelError::from_err(result.unwrap_err().as_ref()),
+            ExcelError::Na
+        );
     }
 
     #[test]
